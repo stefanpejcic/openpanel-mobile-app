@@ -76,6 +76,21 @@ type EncryptedBackupFile = {
   encrypted: string;
 };
 
+// crypto-js generates its 8-byte salt via crypto.getRandomValues, which Hermes on Android doesn't
+// have ("Native crypto module could not be used to get secure random number"). So we pass the salt
+// ourselves. It's stored in plaintext in the output (the OpenSSL "Salted__" header) and only has
+// to be unique per export, not secret or unpredictable -- the password is what protects the file.
+// Timestamp + Math.random is plenty for that, and avoids needing a native RNG module.
+let saltCounter = 0;
+function makeSalt(): CryptoJS.lib.WordArray {
+  saltCounter = (saltCounter + 1) >>> 0;
+  const words = [
+    (Date.now() ^ (Math.random() * 0x100000000)) | 0,
+    ((Math.random() * 0x100000000) ^ (saltCounter << 16)) | 0,
+  ];
+  return CryptoJS.lib.WordArray.create(words, 8);
+}
+
 async function exportServers(servers: ServerMeta[], password: string): Promise<void> {
   const withPasswords = await Promise.all(
     servers.map(async (s) => ({ ...s, password: (await SecureStore.getItemAsync(pwKey(s.id))) ?? '' }))
@@ -88,7 +103,7 @@ async function exportServers(servers: ServerMeta[], password: string): Promise<v
   const file: EncryptedBackupFile = {
     version: BACKUP_VERSION,
     exportedAt: payload.exportedAt,
-    encrypted: CryptoJS.AES.encrypt(JSON.stringify(payload), password).toString(),
+    encrypted: CryptoJS.AES.encrypt(JSON.stringify(payload), password, { salt: makeSalt() }).toString(),
   };
   const out = new File(Paths.cache, `openpanel-servers-${Date.now()}.json`);
   out.write(JSON.stringify(file));
