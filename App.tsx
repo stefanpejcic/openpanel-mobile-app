@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useCallback } from 'react';
+import React, { useEffect, useRef, useState, useCallback } from 'react';
 import {
   View,
   Text,
@@ -6,13 +6,17 @@ import {
   TextInput,
   TouchableOpacity,
   FlatList,
+  ScrollView,
+  KeyboardAvoidingView,
   StyleSheet,
   Alert,
   ActivityIndicator,
   StatusBar,
   Platform,
   BackHandler,
+  useColorScheme,
 } from 'react-native';
+import type { TextInputProps, TextProps } from 'react-native';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import * as SecureStore from 'expo-secure-store';
 import { File, Paths } from 'expo-file-system';
@@ -22,6 +26,8 @@ import CryptoJS from 'crypto-js';
 import { WebView } from 'react-native-webview';
 
 const logoMark = require('./assets/logo-mark.png');
+const serverArt = require('./assets/server.png');
+const backupIcon = require('./assets/icon-backup.png');
 
 type PanelType = 'openpanel' | 'openadmin';
 
@@ -213,8 +219,8 @@ async function testOpenPanelConnection(baseUrl: string, username: string, passwo
     const checkBody = await checkRes.json().catch(() => ({}));
     if ((checkBody?.hint || '').toLowerCase().includes('api access')) {
       throw new Error(
-        "API access is not enabled for this account. Check Account > API Reference in your OpenPanel account " +
-          "— if it's not there, contact your hosting provider to enable API access."
+        "API access is not enabled for this account. Check Account > API Reference in your OpenPanel account. " +
+          "If it's not there, contact your hosting provider to enable API access."
       );
     }
     throw new Error(checkBody?.error || 'Access denied.');
@@ -230,10 +236,13 @@ type Screen =
   | { name: 'edit'; server: ServerMeta; password: string }
   | { name: 'backup' }
   | { name: 'connecting'; server: ServerMeta }
+  | { name: 'failed'; server: ServerMeta; message: string }
   | { name: 'webview'; server: ServerMeta; url: string };
 
 export default function App() {
+  const { c, styles } = useTheme();
   const [servers, setServers] = useState<ServerMeta[]>([]);
+  const [loaded, setLoaded] = useState(false);
   const [statuses, setStatuses] = useState<Record<string, ServerStatus>>({});
   const [screen, setScreen] = useState<Screen>({ name: 'list' });
   // URLs of pages the panel opened as new windows (target="_blank" / window.open), e.g.
@@ -244,14 +253,26 @@ export default function App() {
   const openTab = useCallback((url: string) => setTabs((prev) => [...prev, url]), []);
   const closeTab = useCallback(() => setTabs((prev) => prev.slice(0, -1)), []);
 
+  // Every connect gets a number, so a login that answers after the user went back to the list
+  // (or started another one) is ignored instead of opening its panel anyway.
+  const connectAttempt = useRef(0);
+
+  const backToList = useCallback(() => {
+    connectAttempt.current++;
+    setScreen({ name: 'list' });
+  }, []);
+
+  // The phone's back button: closes the top tab over a panel, and leaves the app's own screens
+  // for the list. On the list and on a panel without tabs it does what Android does by default.
   useEffect(() => {
-    if (screen.name !== 'webview' || tabs.length === 0) return;
+    if (screen.name === 'list' || (screen.name === 'webview' && tabs.length === 0)) return;
     const sub = BackHandler.addEventListener('hardwareBackPress', () => {
-      closeTab();
+      if (screen.name === 'webview') closeTab();
+      else backToList();
       return true;
     });
     return () => sub.remove();
-  }, [screen.name, tabs.length, closeTab]);
+  }, [screen.name, tabs.length, closeTab, backToList]);
 
   const refreshStatuses = useCallback((list: ServerMeta[]) => {
     setStatuses((prev) => {
@@ -267,10 +288,12 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    loadServers().then((list) => {
-      setServers(list);
-      refreshStatuses(list);
-    });
+    loadServers()
+      .then((list) => {
+        setServers(list);
+        refreshStatuses(list);
+      })
+      .finally(() => setLoaded(true));
   }, [refreshStatuses]);
 
   const handleAddServer = useCallback(
@@ -331,6 +354,7 @@ export default function App() {
   );
 
   const handleConnect = useCallback(async (server: ServerMeta) => {
+    const attempt = ++connectAttempt.current;
     if (server.panel === 'openpanel') {
       // No SSO handoff on OpenPanel yet -- open its normal login page and let
       // the user sign in there, same as they would in a regular browser.
@@ -346,6 +370,13 @@ export default function App() {
         body: JSON.stringify({ username: server.username, password }),
       });
       const body = await res.json().catch(() => ({}));
+      if (attempt !== connectAttempt.current) return;
+      if (res.status === 401 && /two-factor/i.test(body?.error || '')) {
+        // The password is right but the account has 2FA on, and the code can't be saved here.
+        // OpenAdmin's own login page asks for it.
+        setScreen({ name: 'webview', server, url: `${server.baseUrl}/login` });
+        return;
+      }
       if (res.status === 401 || res.status === 403) {
         // A genuine credential/account problem -- surface it instead of silently falling back.
         throw new Error(body?.error || `Login failed (HTTP ${res.status})`);
@@ -368,8 +399,8 @@ export default function App() {
       }
       setScreen({ name: 'webview', server, url: `${server.baseUrl}${loginPath}` });
     } catch (err: any) {
-      Alert.alert('Could not connect', err?.message || String(err));
-      setScreen({ name: 'list' });
+      if (attempt !== connectAttempt.current) return;
+      setScreen({ name: 'failed', server, message: err?.message || String(err) });
     }
   }, []);
 
@@ -393,7 +424,7 @@ export default function App() {
   let content: React.ReactNode;
 
   if (screen.name === 'add') {
-    content = <AddServerScreen onCancel={() => setScreen({ name: 'list' })} onSave={handleAddServer} />;
+    content = <AddServerScreen onCancel={backToList} onSave={handleAddServer} />;
   } else if (screen.name === 'edit') {
     content = (
       <AddServerScreen
@@ -403,21 +434,42 @@ export default function App() {
         initialUsername={screen.server.username}
         initialPassword={screen.password}
         initialPanel={screen.server.panel}
-        onCancel={() => setScreen({ name: 'list' })}
+        onCancel={backToList}
         onSave={(name, baseUrl, username, password, panel) =>
           handleEditServer(screen.server.id, name, baseUrl, username, password, panel)
         }
+        onDelete={async () => {
+          await handleDeleteServer(screen.server.id);
+          backToList();
+        }}
       />
     );
   } else if (screen.name === 'backup') {
     content = (
-      <BackupScreen onBack={() => setScreen({ name: 'list' })} onExport={handleExport} onImport={handleImport} />
+      <BackupScreen onBack={backToList} onExport={handleExport} onImport={handleImport} />
     );
-  } else if (screen.name === 'connecting') {
+  } else if (screen.name === 'connecting' || screen.name === 'failed') {
+    const { server } = screen;
     content = (
-      <SafeAreaView style={styles.centerScreen}>
-        <ActivityIndicator size="large" />
-        <Text style={styles.mutedText}>Connecting to {screen.server.name}…</Text>
+      <SafeAreaView style={styles.webviewSafeArea}>
+        <TopBar title={server.name} backLabel="Servers" onBack={backToList} />
+        {screen.name === 'connecting' ? (
+          <View style={styles.centered} accessibilityLiveRegion="polite">
+            <ActivityIndicator size="large" color={c.text} />
+            <T style={styles.centeredText}>Connecting to {server.name}…</T>
+          </View>
+        ) : (
+          <ScrollView contentContainerStyle={styles.failed}>
+            <View style={styles.failedBody} accessibilityLiveRegion="polite">
+              <T style={styles.failedTitle} accessibilityRole="header">
+                Could not connect
+              </T>
+              <T style={styles.failedText}>{screen.message}</T>
+            </View>
+            <PrimaryButton label="Try again" onPress={() => handleConnect(server)} />
+            <SecondaryButton label="Edit server" onPress={() => handleEditPress(server)} />
+          </ScrollView>
+        )}
       </SafeAreaView>
     );
   } else if (screen.name === 'webview') {
@@ -430,32 +482,25 @@ export default function App() {
         onOpenWindow={(e) => openTab(e.nativeEvent.targetUrl)}
         renderLoading={() => (
           <View style={styles.webviewLoading}>
-            <ActivityIndicator size="large" />
+            <ActivityIndicator size="large" color={c.text} />
           </View>
         )}
       />
     );
     content = (
       <SafeAreaView style={styles.webviewSafeArea} edges={['top', 'bottom', 'left', 'right']}>
-        <View style={styles.webviewHeader}>
-          <TouchableOpacity
-            onPress={() => {
-              if (tabs.length > 0) {
-                closeTab();
-                return;
-              }
-              setScreen({ name: 'list' });
-              refreshStatuses(servers);
-            }}
-            style={styles.webviewCloseBtn}
-          >
-            <Text style={styles.webviewCloseText}>{tabs.length > 0 ? '‹ Back' : '‹ Servers'}</Text>
-          </TouchableOpacity>
-          <Text style={styles.webviewTitle} numberOfLines={1}>
-            {screen.server.name}
-          </Text>
-          <View style={styles.webviewCloseBtn} />
-        </View>
+        <TopBar
+          title={screen.server.name}
+          backLabel={tabs.length > 0 ? 'Back' : 'Servers'}
+          onBack={() => {
+            if (tabs.length > 0) {
+              closeTab();
+              return;
+            }
+            backToList();
+            refreshStatuses(servers);
+          }}
+        />
         <View style={styles.webview}>
           {renderWebView(screen.url)}
           {/* tabs sit on top of the main WebView rather than replacing it, so closing one
@@ -472,9 +517,9 @@ export default function App() {
     content = (
       <ServerListScreen
         servers={servers}
+        loaded={loaded}
         statuses={statuses}
         onConnect={handleConnect}
-        onDelete={handleDeleteServer}
         onEdit={handleEditPress}
         onAdd={() => setScreen({ name: 'add' })}
         onBackup={() => setScreen({ name: 'backup' })}
@@ -482,91 +527,304 @@ export default function App() {
     );
   }
 
-  return <SafeAreaProvider>{content}</SafeAreaProvider>;
+  return (
+    <SafeAreaProvider>
+      <StatusBar barStyle={c.dark ? 'light-content' : 'dark-content'} />
+      {content}
+    </SafeAreaProvider>
+  );
 }
 
-function StatusDot({ status }: { status: ServerStatus | undefined }) {
-  const color =
-    status === 'online' ? '#2ecc71' : status === 'offline' ? '#e74c3c' : '#ccc';
+// Colors of the OpenPanel website and panels (graphite.css): neutral grays, one green, red only
+// for errors and removing. Dark mode follows the phone.
+const light = {
+  dark: false,
+  bg: '#fafaf9',
+  sheet: '#ffffff',
+  line: '#d9d9d5',
+  text: '#171717',
+  muted: '#5c5c59',
+  placeholder: '#6b6b68',
+  onText: '#fafaf9',
+  idle: '#c0c0bc',
+  green: '#0b7a55',
+  red: '#b3232a',
+};
+const dark: typeof light = {
+  dark: true,
+  bg: '#141414',
+  sheet: '#1a1a1a',
+  line: '#363636',
+  text: '#fafafa',
+  muted: '#a3a3a3',
+  placeholder: '#949494',
+  onText: '#141414',
+  idle: '#5c5c5c',
+  green: '#34d399',
+  red: '#f87171',
+};
+
+function useTheme() {
+  const c = useColorScheme() === 'dark' ? dark : light;
+  return { c, styles: c.dark ? darkStyles : lightStyles };
+}
+
+function T({ style, ...props }: TextProps) {
+  const { styles } = useTheme();
+  return <Text {...props} style={[styles.base, style]} />;
+}
+
+function PrimaryButton({ label, disabled, onPress }: { label: string; disabled?: boolean; onPress: () => void }) {
+  const { styles } = useTheme();
+  return (
+    <TouchableOpacity
+      style={[styles.primaryButton, disabled && styles.disabled]}
+      disabled={disabled}
+      onPress={onPress}
+      accessibilityRole="button"
+      accessibilityState={{ disabled: !!disabled }}
+    >
+      <T style={styles.primaryButtonText}>{label}</T>
+    </TouchableOpacity>
+  );
+}
+
+function SecondaryButton({
+  label,
+  danger,
+  disabled,
+  onPress,
+}: {
+  label: string;
+  danger?: boolean;
+  disabled?: boolean;
+  onPress: () => void;
+}) {
+  const { styles } = useTheme();
+  return (
+    <TouchableOpacity
+      style={[styles.secondaryButton, disabled && styles.disabled]}
+      disabled={disabled}
+      onPress={onPress}
+      accessibilityRole="button"
+      accessibilityState={{ disabled: !!disabled }}
+    >
+      <T style={[styles.secondaryButtonText, danger && styles.dangerText]}>{label}</T>
+    </TouchableOpacity>
+  );
+}
+
+function Field({ label, password, ...props }: TextInputProps & { label: string; password?: boolean }) {
+  const { c, styles } = useTheme();
+  const [shown, setShown] = useState(false);
+  const [focused, setFocused] = useState(false);
+  return (
+    <View style={styles.field}>
+      <T style={styles.label}>{label}</T>
+      <View style={[styles.inputBox, focused && styles.inputBoxFocused]}>
+        <TextInput
+          {...props}
+          style={styles.input}
+          accessibilityLabel={label}
+          placeholderTextColor={c.placeholder}
+          selectionColor={c.muted}
+          secureTextEntry={password && !shown}
+          onFocus={() => setFocused(true)}
+          onBlur={() => setFocused(false)}
+        />
+        {password && (
+          <TouchableOpacity
+            style={styles.showButton}
+            onPress={() => setShown((v) => !v)}
+            accessibilityRole="button"
+            accessibilityLabel={shown ? 'Hide password' : 'Show password'}
+          >
+            <T style={styles.showText}>{shown ? 'Hide' : 'Show'}</T>
+          </TouchableOpacity>
+        )}
+      </View>
+    </View>
+  );
+}
+
+function Notice({ text, error, onLayout }: { text: string; error?: boolean; onLayout?: () => void }) {
+  const { styles } = useTheme();
+  return (
+    <View
+      style={[styles.notice, error && styles.noticeError]}
+      onLayout={onLayout}
+      accessibilityRole="alert"
+      accessibilityLiveRegion="polite"
+    >
+      <T style={[styles.noticeText, error && styles.dangerText]}>{text}</T>
+    </View>
+  );
+}
+
+// A screen with a title and fields: scrolls, and keeps the focused field above the keyboard
+function FormScreen({
+  title,
+  scrollRef,
+  children,
+}: {
+  title: string;
+  scrollRef?: React.RefObject<ScrollView | null>;
+  children: React.ReactNode;
+}) {
+  const { styles } = useTheme();
+  return (
+    <KeyboardAvoidingView style={styles.fill} behavior="padding">
+      <SafeAreaView style={styles.fill}>
+        <ScrollView ref={scrollRef} contentContainerStyle={styles.formContent} keyboardShouldPersistTaps="handled">
+          <View style={styles.headerRow}>
+            <T style={styles.header} accessibilityRole="header">
+              {title}
+            </T>
+          </View>
+          {children}
+        </ScrollView>
+      </SafeAreaView>
+    </KeyboardAvoidingView>
+  );
+}
+
+// The slim bar over a panel. Font growth is capped here so the name still fits beside the button.
+function TopBar({ title, backLabel, onBack }: { title: string; backLabel: string; onBack: () => void }) {
+  const { styles } = useTheme();
+  return (
+    <View style={styles.topBar}>
+      <TouchableOpacity
+        onPress={onBack}
+        style={styles.topBarSide}
+        accessibilityRole="button"
+        accessibilityLabel={backLabel === 'Servers' ? 'Back to servers' : backLabel}
+      >
+        <T style={styles.topBarBack} numberOfLines={1} maxFontSizeMultiplier={1.3}>
+          ‹ {backLabel}
+        </T>
+      </TouchableOpacity>
+      <T style={styles.topBarTitle} numberOfLines={1} maxFontSizeMultiplier={1.3} accessibilityRole="header">
+        {title}
+      </T>
+      <View style={styles.topBarSide} />
+    </View>
+  );
+}
+
+const STATUS_TEXT: Record<ServerStatus, string> = {
+  checking: 'checking status',
+  online: 'online',
+  offline: 'not reachable',
+};
+
+function StatusDot({ status }: { status: ServerStatus }) {
+  const { c, styles } = useTheme();
+  const color = status === 'online' ? c.green : status === 'offline' ? c.red : c.idle;
   return <View style={[styles.statusDot, { backgroundColor: color }]} />;
+}
+
+function ServerRow({
+  server,
+  status,
+  onConnect,
+  onEdit,
+}: {
+  server: ServerMeta;
+  status: ServerStatus;
+  onConnect: () => void;
+  onEdit: () => void;
+}) {
+  const { styles } = useTheme();
+  const address = server.baseUrl.replace(/^https?:\/\//, '');
+  const panel = server.panel === 'openpanel' ? 'OpenPanel' : 'OpenAdmin';
+  return (
+    <View style={styles.serverRow}>
+      <TouchableOpacity
+        style={styles.serverMain}
+        onPress={onConnect}
+        accessibilityRole="button"
+        accessibilityLabel={`${server.name}, ${address}, ${panel}, ${STATUS_TEXT[status]}`}
+      >
+        <StatusDot status={status} />
+        <View style={styles.serverText}>
+          <T style={styles.serverName} numberOfLines={2}>
+            {server.name}
+          </T>
+          <T style={styles.serverSub} numberOfLines={2}>
+            {address}
+          </T>
+          <T style={styles.serverPanel}>{panel}</T>
+        </View>
+      </TouchableOpacity>
+      <TouchableOpacity
+        style={styles.editButton}
+        onPress={onEdit}
+        accessibilityRole="button"
+        accessibilityLabel={`Edit ${server.name}`}
+      >
+        <T style={styles.editText}>Edit</T>
+      </TouchableOpacity>
+    </View>
+  );
 }
 
 function ServerListScreen({
   servers,
+  loaded,
   statuses,
   onConnect,
-  onDelete,
   onEdit,
   onAdd,
   onBackup,
 }: {
   servers: ServerMeta[];
+  loaded: boolean;
   statuses: Record<string, ServerStatus>;
   onConnect: (s: ServerMeta) => void;
-  onDelete: (id: string) => void;
   onEdit: (s: ServerMeta) => void;
   onAdd: () => void;
   onBackup: () => void;
 }) {
+  const { styles } = useTheme();
   return (
-    <SafeAreaView style={styles.screen}>
-      <StatusBar barStyle="dark-content" />
+    <SafeAreaView style={styles.listScreen}>
       <View style={styles.headerRow}>
         <Image source={logoMark} style={styles.headerLogo} resizeMode="contain" />
-        <Text style={styles.header}>OpenPanel</Text>
-        <View style={{ flex: 1 }} />
+        <T style={styles.header} accessibilityRole="header">
+          OpenPanel
+        </T>
         <TouchableOpacity
           onPress={onBackup}
-          hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+          style={styles.headerButton}
+          accessibilityRole="button"
           accessibilityLabel="Backup and restore servers"
         >
-          <Text style={styles.headerBackupIcon}>💾</Text>
+          <Image source={backupIcon} style={styles.headerIcon} />
         </TouchableOpacity>
       </View>
       <FlatList
+        style={styles.fill}
         data={servers}
         keyExtractor={(s) => s.id}
         contentContainerStyle={styles.listContent}
         ListEmptyComponent={
-          <Text style={styles.mutedText}>No servers yet. Add one to get started.</Text>
+          loaded ? (
+            <View style={styles.centered}>
+              <Image source={serverArt} style={styles.emptyArt} resizeMode="contain" />
+              <T style={styles.centeredText}>No servers yet. Add one to get started.</T>
+            </View>
+          ) : null
         }
         renderItem={({ item }) => (
-          <TouchableOpacity style={styles.serverRow} onPress={() => onConnect(item)}>
-            <StatusDot status={statuses[item.id]} />
-            <View style={{ flex: 1 }}>
-              <Text style={styles.serverName}>{item.name}</Text>
-              <Text style={styles.serverSub}>
-                {item.username}@{item.baseUrl.replace(/^https?:\/\//, '')}
-              </Text>
-              <Text style={styles.serverPanelLabel}>
-                {item.panel === 'openpanel' ? 'OpenPanel account' : 'OpenAdmin server'}
-              </Text>
-            </View>
-            <View style={styles.rowActions}>
-              <TouchableOpacity
-                onPress={() => onEdit(item)}
-                hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
-              >
-                <Text style={styles.editText}>Edit</Text>
-              </TouchableOpacity>
-              <TouchableOpacity
-                onPress={() =>
-                  Alert.alert('Remove server', `Remove ${item.name}?`, [
-                    { text: 'Cancel', style: 'cancel' },
-                    { text: 'Remove', style: 'destructive', onPress: () => onDelete(item.id) },
-                  ])
-                }
-                hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
-              >
-                <Text style={styles.deleteText}>Remove</Text>
-              </TouchableOpacity>
-            </View>
-          </TouchableOpacity>
+          <ServerRow
+            server={item}
+            status={statuses[item.id] ?? 'checking'}
+            onConnect={() => onConnect(item)}
+            onEdit={() => onEdit(item)}
+          />
         )}
       />
-      <TouchableOpacity style={styles.primaryButton} onPress={onAdd}>
-        <Text style={styles.primaryButtonText}>+ Add server</Text>
-      </TouchableOpacity>
+      <PrimaryButton label="+ Add server" disabled={!loaded} onPress={onAdd} />
     </SafeAreaView>
   );
 }
@@ -574,25 +832,26 @@ function ServerListScreen({
 function PanelTypeOption({
   label,
   selected,
-  accentColor,
   onPress,
 }: {
   label: string;
   selected: boolean;
-  accentColor: string;
   onPress: () => void;
 }) {
+  const { c, styles } = useTheme();
   return (
     <TouchableOpacity
-      style={[styles.panelOption, selected && { borderColor: accentColor }]}
+      style={[styles.panelOption, selected && styles.panelOptionSelected]}
       onPress={onPress}
+      accessibilityRole="radio"
+      accessibilityState={{ checked: selected }}
     >
       <Image
         source={logoMark}
-        style={[styles.panelOptionLogo, { tintColor: accentColor }]}
+        style={[styles.panelOptionLogo, { tintColor: selected ? c.text : c.muted }]}
         resizeMode="contain"
       />
-      <Text style={[styles.panelOptionLabel, selected && { color: accentColor }]}>{label}</Text>
+      <T style={[styles.panelOptionLabel, selected && styles.panelOptionLabelSelected]}>{label}</T>
     </TouchableOpacity>
   );
 }
@@ -606,6 +865,7 @@ function AddServerScreen({
   initialPanel,
   onCancel,
   onSave,
+  onDelete,
 }: {
   mode?: 'add' | 'edit';
   initialName?: string;
@@ -621,13 +881,15 @@ function AddServerScreen({
     password: string,
     panel: PanelType
   ) => Promise<void>;
+  onDelete?: () => void;
 }) {
+  const { styles } = useTheme();
   const [name, setName] = useState(initialName ?? '');
   const [baseUrl, setBaseUrl] = useState(initialBaseUrl ?? '');
   const [username, setUsername] = useState(initialUsername ?? '');
   const [password, setPassword] = useState(initialPassword ?? '');
-  const [showPassword, setShowPassword] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
   const [panel, setPanel] = useState<PanelType>(initialPanel ?? 'openpanel');
   // When editing, the panel type is already known -- don't let the auto-pick
   // effect below flip it just because the user is tweaking the URL.
@@ -646,108 +908,88 @@ function AddServerScreen({
     setPanelTouched(true);
   };
 
+  // The error sits above the Save button, which is at the end of the form
+  const scrollRef = useRef<ScrollView>(null);
+  const showError = () => scrollRef.current?.scrollToEnd();
+
   const canSave = name.trim() && baseUrl.trim() && username.trim() && password.length > 0 && !saving;
 
+  const save = async () => {
+    setSaving(true);
+    setError('');
+    try {
+      await onSave(name.trim(), baseUrl, username.trim(), password, panel);
+    } catch (err: any) {
+      setError(
+        `${mode === 'edit' ? 'Could not save changes' : 'Could not add server'}. ${err?.message || String(err)}`
+      );
+    } finally {
+      setSaving(false);
+    }
+  };
+
   return (
-    <SafeAreaView style={styles.screen}>
-      <Text style={styles.header}>{mode === 'edit' ? 'Edit server' : 'Add server'}</Text>
-      <View style={styles.form}>
-        <Text style={styles.label}>Type</Text>
-        <View style={styles.panelPickerRow}>
-          <PanelTypeOption
-            label="OpenPanel"
-            accentColor="#2e7dd7"
-            selected={panel === 'openpanel'}
-            onPress={() => selectPanel('openpanel')}
-          />
-          <PanelTypeOption
-            label="OpenAdmin"
-            accentColor="#111"
-            selected={panel === 'openadmin'}
-            onPress={() => selectPanel('openadmin')}
-          />
-        </View>
+    <FormScreen title={mode === 'edit' ? 'Edit server' : 'Add server'} scrollRef={scrollRef}>
+      <View style={styles.panelPickerRow} accessibilityRole="radiogroup" accessibilityLabel="Type">
+        <PanelTypeOption label="OpenPanel" selected={panel === 'openpanel'} onPress={() => selectPanel('openpanel')} />
+        <PanelTypeOption label="OpenAdmin" selected={panel === 'openadmin'} onPress={() => selectPanel('openadmin')} />
+      </View>
 
-        <Text style={styles.label}>Name</Text>
-        <TextInput
-          style={styles.input}
-          value={name}
-          onChangeText={setName}
-          placeholder="My server"
-          placeholderTextColor="#999"
-        />
+      <Field label="Name" value={name} onChangeText={setName} placeholder="My server" />
+      <Field
+        label="Server URL"
+        value={baseUrl}
+        onChangeText={setBaseUrl}
+        placeholder={panel === 'openpanel' ? 'panel.example.com:2083' : 'panel.example.com:2087'}
+        autoCapitalize="none"
+        autoCorrect={false}
+        keyboardType={Platform.OS === 'ios' ? 'url' : 'default'}
+      />
+      <Field label="Username" value={username} onChangeText={setUsername} autoCapitalize="none" autoCorrect={false} />
+      <Field
+        label="Password"
+        password
+        value={password}
+        onChangeText={setPassword}
+        autoCapitalize="none"
+        autoCorrect={false}
+      />
 
-        <Text style={styles.label}>Server URL</Text>
-        <TextInput
-          style={styles.input}
-          value={baseUrl}
-          onChangeText={setBaseUrl}
-          placeholder="panel.example.com:2083 (OpenPanel) or :2087 (OpenAdmin)"
-          placeholderTextColor="#999"
-          autoCapitalize="none"
-          autoCorrect={false}
-          keyboardType={Platform.OS === 'ios' ? 'url' : 'default'}
-        />
-
-        <Text style={styles.label}>Username</Text>
-        <TextInput
-          style={styles.input}
-          value={username}
-          onChangeText={setUsername}
-          autoCapitalize="none"
-          autoCorrect={false}
-        />
-
-        <Text style={styles.label}>Password</Text>
-        <View style={styles.passwordRow}>
-          <TextInput
-            style={[styles.input, styles.passwordInput]}
-            value={password}
-            onChangeText={setPassword}
-            secureTextEntry={!showPassword}
-            autoCapitalize="none"
-            autoCorrect={false}
-          />
-          <TouchableOpacity
-            style={styles.passwordToggle}
-            onPress={() => setShowPassword((v) => !v)}
-            hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
-          >
-            <Text style={styles.passwordToggleText}>{showPassword ? 'Hide' : 'Show'}</Text>
-          </TouchableOpacity>
-        </View>
-
-        <TouchableOpacity
-          style={[styles.primaryButton, !canSave && styles.primaryButtonDisabled]}
-          disabled={!canSave}
-          onPress={async () => {
-            setSaving(true);
-            try {
-              await onSave(name.trim(), baseUrl, username.trim(), password, panel);
-            } catch (err: any) {
-              Alert.alert(mode === 'edit' ? 'Could not save changes' : 'Could not add server', err?.message || String(err));
-            } finally {
-              setSaving(false);
-            }
-          }}
-        >
-          <Text style={styles.primaryButtonText}>
-            {saving
+      <View style={styles.formActions}>
+        {!!error && <Notice error text={error} onLayout={showError} />}
+        <PrimaryButton
+          label={
+            saving
               ? panel === 'openpanel'
                 ? 'Testing connection…'
                 : 'Saving…'
               : mode === 'edit'
                 ? 'Save changes'
-                : 'Save'}
-          </Text>
-        </TouchableOpacity>
-        <TouchableOpacity style={styles.secondaryButton} onPress={onCancel}>
-          <Text style={styles.secondaryButtonText}>Cancel</Text>
-        </TouchableOpacity>
+                : 'Save'
+          }
+          disabled={!canSave}
+          onPress={save}
+        />
+        <SecondaryButton label="Cancel" onPress={onCancel} />
+        {onDelete && (
+          <SecondaryButton
+            label="Remove server"
+            danger
+            disabled={saving}
+            onPress={() =>
+              Alert.alert('Remove server', `Remove ${initialName}?`, [
+                { text: 'Cancel', style: 'cancel' },
+                { text: 'Remove', style: 'destructive', onPress: onDelete },
+              ])
+            }
+          />
+        )}
       </View>
-    </SafeAreaView>
+    </FormScreen>
   );
 }
+
+type BackupResult = { section: 'export' | 'import'; text: string; error?: boolean };
 
 function BackupScreen({
   onBack,
@@ -758,27 +1000,32 @@ function BackupScreen({
   onExport: (password: string) => Promise<void>;
   onImport: (password: string) => Promise<number>;
 }) {
+  const { styles } = useTheme();
   const [busy, setBusy] = useState<'export' | 'import' | null>(null);
+  const [result, setResult] = useState<BackupResult | null>(null);
   const [exportPassword, setExportPassword] = useState('');
-  const [showExportPassword, setShowExportPassword] = useState(false);
   const [importPassword, setImportPassword] = useState('');
-  const [showImportPassword, setShowImportPassword] = useState(false);
 
   const handleExportPress = () => {
     Alert.alert(
       'Export servers',
-      'The file will be encrypted with the password below. Keep the password somewhere safe -- without it, the backup can\'t be restored.',
+      'The file will be encrypted with the password below. Keep the password somewhere safe, without it the backup can\'t be restored.',
       [
         { text: 'Cancel', style: 'cancel' },
         {
           text: 'Export',
           onPress: async () => {
             setBusy('export');
+            setResult(null);
             try {
               await onExport(exportPassword);
               setExportPassword('');
             } catch (err: any) {
-              Alert.alert('Could not export servers', err?.message || String(err));
+              setResult({
+                section: 'export',
+                error: true,
+                text: `Could not export servers. ${err?.message || String(err)}`,
+              });
             } finally {
               setBusy(null);
             }
@@ -790,175 +1037,201 @@ function BackupScreen({
 
   const handleImportPress = async () => {
     setBusy('import');
+    setResult(null);
     try {
       const added = await onImport(importPassword);
       setImportPassword('');
-      Alert.alert(
-        'Import complete',
-        added > 0 ? `Added ${added} server${added === 1 ? '' : 's'}.` : 'No new servers found in that file.'
-      );
+      setResult({
+        section: 'import',
+        text: added > 0 ? `Added ${added} server${added === 1 ? '' : 's'}.` : 'No new servers were added.',
+      });
     } catch (err: any) {
-      Alert.alert('Could not import servers', err?.message || String(err));
+      setResult({ section: 'import', error: true, text: `Could not import servers. ${err?.message || String(err)}` });
     } finally {
       setBusy(null);
     }
   };
 
   return (
-    <SafeAreaView style={styles.screen}>
-      <Text style={styles.header}>Backup & restore</Text>
-      <View style={styles.form}>
-        <Text style={styles.label}>Export</Text>
-        <Text style={styles.mutedText}>
-          Set a password to encrypt your saved servers and their logins into a file you can keep as a backup
-          or move to another device.
-        </Text>
-        <View style={styles.passwordRow}>
-          <TextInput
-            style={[styles.input, styles.passwordInput]}
-            value={exportPassword}
-            onChangeText={setExportPassword}
-            placeholder="Password to encrypt with"
-            placeholderTextColor="#999"
-            secureTextEntry={!showExportPassword}
-            autoCapitalize="none"
-            autoCorrect={false}
-          />
-          <TouchableOpacity
-            style={styles.passwordToggle}
-            onPress={() => setShowExportPassword((v) => !v)}
-            hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
-          >
-            <Text style={styles.passwordToggleText}>{showExportPassword ? 'Hide' : 'Show'}</Text>
-          </TouchableOpacity>
-        </View>
-        <TouchableOpacity
-          style={[styles.primaryButton, (busy !== null || !exportPassword) && styles.primaryButtonDisabled]}
+    <FormScreen title="Backup & restore">
+      <T style={styles.sectionTitle} accessibilityRole="header">
+        Export
+      </T>
+      <T style={styles.sectionText}>
+        Set a password to encrypt your saved servers and their logins into a file you can keep as a backup or move to
+        another device.
+      </T>
+      <Field
+        label="Password to encrypt with"
+        password
+        value={exportPassword}
+        onChangeText={setExportPassword}
+        autoCapitalize="none"
+        autoCorrect={false}
+      />
+      <View style={styles.sectionAction}>
+        {result?.section === 'export' && <Notice error={result.error} text={result.text} />}
+        <PrimaryButton
+          label={busy === 'export' ? 'Exporting…' : 'Export servers'}
           disabled={busy !== null || !exportPassword}
           onPress={handleExportPress}
-        >
-          <Text style={styles.primaryButtonText}>{busy === 'export' ? 'Exporting…' : 'Export servers'}</Text>
-        </TouchableOpacity>
+        />
+      </View>
 
-        <Text style={[styles.label, { marginTop: 28 }]}>Import</Text>
-        <Text style={styles.mutedText}>
-          Pick a file exported from this app before, and enter the password it was encrypted with.
-        </Text>
-        <View style={styles.passwordRow}>
-          <TextInput
-            style={[styles.input, styles.passwordInput]}
-            value={importPassword}
-            onChangeText={setImportPassword}
-            placeholder="Password it was encrypted with"
-            placeholderTextColor="#999"
-            secureTextEntry={!showImportPassword}
-            autoCapitalize="none"
-            autoCorrect={false}
-          />
-          <TouchableOpacity
-            style={styles.passwordToggle}
-            onPress={() => setShowImportPassword((v) => !v)}
-            hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
-          >
-            <Text style={styles.passwordToggleText}>{showImportPassword ? 'Hide' : 'Show'}</Text>
-          </TouchableOpacity>
-        </View>
-        <TouchableOpacity
-          style={[styles.primaryButton, (busy !== null || !importPassword) && styles.primaryButtonDisabled]}
+      <View style={styles.divider} />
+
+      <T style={styles.sectionTitle} accessibilityRole="header">
+        Import
+      </T>
+      <T style={styles.sectionText}>
+        Pick a file exported from this app before, and enter the password it was encrypted with.
+      </T>
+      <Field
+        label="Password it was encrypted with"
+        password
+        value={importPassword}
+        onChangeText={setImportPassword}
+        autoCapitalize="none"
+        autoCorrect={false}
+      />
+      <View style={styles.sectionAction}>
+        {result?.section === 'import' && <Notice error={result.error} text={result.text} />}
+        <PrimaryButton
+          label={busy === 'import' ? 'Importing…' : 'Import servers'}
           disabled={busy !== null || !importPassword}
           onPress={handleImportPress}
-        >
-          <Text style={styles.primaryButtonText}>{busy === 'import' ? 'Importing…' : 'Import servers'}</Text>
-        </TouchableOpacity>
-
-        <TouchableOpacity style={styles.secondaryButton} onPress={onBack} disabled={busy !== null}>
-          <Text style={styles.secondaryButtonText}>Back</Text>
-        </TouchableOpacity>
+        />
       </View>
-    </SafeAreaView>
+
+      <SecondaryButton label="Back" onPress={onBack} disabled={busy !== null} />
+    </FormScreen>
   );
 }
 
-const styles = StyleSheet.create({
-  screen: { flex: 1, backgroundColor: '#fff', paddingHorizontal: 20, paddingTop: 12 },
-  centerScreen: { flex: 1, alignItems: 'center', justifyContent: 'center', backgroundColor: '#fff' },
-  headerRow: { flexDirection: 'row', alignItems: 'center', marginBottom: 16 },
-  headerLogo: { width: 30, height: 30, marginRight: 10 },
-  header: { fontSize: 28, fontWeight: '700' },
-  headerBackupIcon: { fontSize: 24 },
-  mutedText: { color: '#666', marginTop: 12, textAlign: 'center' },
-  listContent: { paddingBottom: 12 },
-  serverRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingVertical: 14,
-    borderBottomWidth: StyleSheet.hairlineWidth,
-    borderBottomColor: '#ddd',
-  },
-  statusDot: { width: 9, height: 9, borderRadius: 5, marginRight: 12 },
-  serverName: { fontSize: 17, fontWeight: '600' },
-  serverSub: { fontSize: 13, color: '#777', marginTop: 2 },
-  serverPanelLabel: { fontSize: 11, color: '#aaa', marginTop: 2 },
-  rowActions: { alignItems: 'flex-end', gap: 8 },
-  editText: { color: '#007aff', fontSize: 13 },
-  deleteText: { color: '#c0392b', fontSize: 13 },
-  primaryButton: {
-    backgroundColor: '#111',
-    borderRadius: 10,
-    paddingVertical: 14,
-    alignItems: 'center',
-    marginTop: 12,
-    marginBottom: 8,
-  },
-  primaryButtonDisabled: { opacity: 0.4 },
-  primaryButtonText: { color: '#fff', fontSize: 16, fontWeight: '600' },
-  secondaryButton: { alignItems: 'center', paddingVertical: 12 },
-  secondaryButtonText: { color: '#555', fontSize: 15 },
-  form: { marginTop: 8 },
-  panelPickerRow: { flexDirection: 'row', gap: 10 },
-  panelOption: {
-    flex: 1,
-    alignItems: 'center',
-    borderWidth: 2,
-    borderColor: '#ddd',
-    borderRadius: 10,
-    paddingVertical: 14,
-  },
-  panelOptionLogo: { width: 28, height: 28, marginBottom: 6 },
-  panelOptionLabel: { fontSize: 14, fontWeight: '600', color: '#555' },
-  label: { fontSize: 13, color: '#555', marginTop: 14, marginBottom: 6 },
-  input: {
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: '#ccc',
-    borderRadius: 8,
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-    fontSize: 16,
-    color: '#111',
-  },
-  passwordRow: { flexDirection: 'row', alignItems: 'center' },
-  passwordInput: { flex: 1 },
-  passwordToggle: { marginLeft: 10, paddingVertical: 10, paddingHorizontal: 4 },
-  passwordToggleText: { color: '#007aff', fontSize: 14, fontWeight: '600' },
-  webviewSafeArea: { flex: 1, backgroundColor: '#fff' },
-  webviewHeader: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-    borderBottomWidth: StyleSheet.hairlineWidth,
-    borderBottomColor: '#ddd',
-  },
-  webviewCloseBtn: { minWidth: 70 },
-  webviewCloseText: { fontSize: 16, color: '#007aff' },
-  webviewTitle: { flex: 1, textAlign: 'center', fontSize: 16, fontWeight: '600' },
-  webview: { flex: 1 },
-  webviewTab: { ...StyleSheet.absoluteFill, backgroundColor: '#fff' },
-  webviewLoading: {
-    ...StyleSheet.absoluteFill,
-    alignItems: 'center',
-    justifyContent: 'center',
-    backgroundColor: '#fff',
-  },
-});
+const makeStyles = (c: typeof light) =>
+  StyleSheet.create({
+    // Geist is built into the app by the expo-font plugin (app.json), see CLAUDE.md
+    base: { fontFamily: 'Geist', fontSize: 15, color: c.text },
+    fill: { flex: 1, backgroundColor: c.bg },
+    listScreen: { flex: 1, backgroundColor: c.bg, paddingHorizontal: 20, paddingBottom: 16 },
+    headerRow: { flexDirection: 'row', alignItems: 'center', minHeight: 64 },
+    headerLogo: { width: 28, height: 28, marginRight: 9, tintColor: c.text },
+    header: { flex: 1, fontSize: 24, fontWeight: '600', letterSpacing: -0.7 },
+    headerButton: { width: 44, height: 44, marginRight: -10, alignItems: 'center', justifyContent: 'center' },
+    headerIcon: { width: 24, height: 24, tintColor: c.muted },
+    listContent: { flexGrow: 1, paddingBottom: 12 },
+    centered: { flex: 1, alignItems: 'center', justifyContent: 'center', gap: 20, padding: 20 },
+    centeredText: { color: c.muted, textAlign: 'center', lineHeight: 22 },
+    emptyArt: { width: 188, height: 140 },
+
+    serverRow: { flexDirection: 'row', alignItems: 'center', borderBottomWidth: 1, borderBottomColor: c.line },
+    serverMain: { flex: 1, flexDirection: 'row', alignItems: 'center', paddingVertical: 15 },
+    statusDot: { width: 10, height: 10, borderRadius: 5, marginRight: 15 },
+    serverText: { flex: 1, gap: 2 },
+    serverName: { fontSize: 17, fontWeight: '600' },
+    serverSub: { fontSize: 14, color: c.muted },
+    serverPanel: { fontSize: 13, color: c.muted },
+    editButton: { minWidth: 56, minHeight: 48, alignItems: 'flex-end', justifyContent: 'center' },
+    editText: { fontSize: 14, color: c.muted },
+
+    primaryButton: {
+      minHeight: 50,
+      backgroundColor: c.text,
+      borderRadius: 10,
+      paddingHorizontal: 16,
+      paddingVertical: 13,
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
+    primaryButtonText: { color: c.onText, fontSize: 16, fontWeight: '600', textAlign: 'center' },
+    secondaryButton: { minHeight: 46, alignItems: 'center', justifyContent: 'center', paddingVertical: 10 },
+    secondaryButtonText: { color: c.muted, fontWeight: '500', textAlign: 'center' },
+    dangerText: { color: c.red },
+    disabled: { opacity: 0.4 },
+
+    formContent: { flexGrow: 1, paddingHorizontal: 20, paddingBottom: 12 },
+    formActions: { marginTop: 'auto', paddingTop: 24, gap: 6 },
+    panelPickerRow: { flexDirection: 'row', gap: 10 },
+    panelOption: {
+      flex: 1,
+      alignItems: 'center',
+      gap: 7,
+      borderWidth: 1,
+      borderColor: c.line,
+      borderRadius: 12,
+      paddingVertical: 14,
+      paddingHorizontal: 6,
+      backgroundColor: c.sheet,
+    },
+    panelOptionSelected: { borderColor: c.text },
+    panelOptionLogo: { width: 24, height: 24 },
+    panelOptionLabel: { fontWeight: '500', color: c.muted },
+    panelOptionLabelSelected: { color: c.text },
+    field: { marginTop: 14 },
+    label: { fontSize: 13, color: c.muted, marginBottom: 6 },
+    inputBox: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      borderWidth: 1,
+      borderColor: c.line,
+      borderRadius: 9,
+      backgroundColor: c.sheet,
+    },
+    inputBoxFocused: { borderColor: c.text },
+    input: {
+      flex: 1,
+      minWidth: 0,
+      minHeight: 46,
+      paddingHorizontal: 13,
+      paddingVertical: 10,
+      fontFamily: 'Geist',
+      fontSize: 16,
+      color: c.text,
+    },
+    showButton: { minWidth: 44, minHeight: 46, paddingHorizontal: 13, alignItems: 'center', justifyContent: 'center' },
+    showText: { fontSize: 14, color: c.muted },
+    notice: {
+      borderWidth: 1,
+      borderColor: c.line,
+      borderRadius: 9,
+      backgroundColor: c.sheet,
+      paddingHorizontal: 13,
+      paddingVertical: 11,
+      marginBottom: 6,
+    },
+    noticeError: { borderColor: c.red },
+    noticeText: { fontSize: 14, lineHeight: 20 },
+
+    sectionTitle: { fontSize: 17, fontWeight: '600', marginBottom: 6 },
+    sectionText: { fontSize: 14, lineHeight: 21, color: c.muted },
+    sectionAction: { marginTop: 14 },
+    divider: { height: 1, backgroundColor: c.line, marginVertical: 26 },
+
+    failed: { flexGrow: 1, paddingHorizontal: 20, paddingBottom: 12, gap: 6 },
+    failedBody: { flex: 1, justifyContent: 'center', gap: 10, paddingVertical: 24 },
+    failedTitle: { fontSize: 20, fontWeight: '600', letterSpacing: -0.5, textAlign: 'center', color: c.red },
+    failedText: { lineHeight: 22, color: c.muted, textAlign: 'center' },
+
+    webviewSafeArea: { flex: 1, backgroundColor: c.bg },
+    topBar: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      minHeight: 44,
+      borderBottomWidth: 1,
+      borderBottomColor: c.line,
+    },
+    topBarSide: { minWidth: 104, minHeight: 44, paddingHorizontal: 16, justifyContent: 'center' },
+    topBarBack: { color: c.muted },
+    topBarTitle: { flex: 1, textAlign: 'center', fontWeight: '600' },
+    webview: { flex: 1, backgroundColor: c.bg },
+    webviewTab: { ...StyleSheet.absoluteFill, backgroundColor: c.bg },
+    webviewLoading: {
+      ...StyleSheet.absoluteFill,
+      alignItems: 'center',
+      justifyContent: 'center',
+      backgroundColor: c.bg,
+    },
+  });
+
+const lightStyles = makeStyles(light);
+const darkStyles = makeStyles(dark);
