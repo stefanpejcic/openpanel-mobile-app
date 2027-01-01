@@ -2,6 +2,11 @@
 
 OpenPanel, in your pocket. Manage your OpenPanel accounts and OpenAdmin servers from your phone - add every server you run, check their status, and log in without typing a URL each time.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screens-dark.png">
+  <img src="docs/screens-light.png" alt="The app on four phones: empty server list, adding a server, the list of servers, and a server's dashboard">
+</picture>
+
 See it at [openpanel.com/features/mobile](https://openpanel.com/features/mobile/), including the download link, screenshots, and FAQ.
 
 ## Features
